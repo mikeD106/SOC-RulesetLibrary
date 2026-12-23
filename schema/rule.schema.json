@@ -1,0 +1,166 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Elastic detection rule baseline",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "rule_id", "name", "description", "author", "type", "language", "query",
+    "interval", "from", "to", "max_signals", "enabled", "severity",
+    "risk_score", "tags", "false_positives", "references", "note", "threat",
+    "meta"
+  ],
+  "properties": {
+    "rule_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "name": { "type": "string", "minLength": 5, "maxLength": 150 },
+    "description": { "type": "string", "minLength": 10 },
+    "author": {
+      "type": "array", "minItems": 1,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "license": { "type": "string" },
+    "type": { "enum": ["esql", "query"] },
+    "language": { "enum": ["esql", "lucene", "kuery"] },
+    "index": {
+      "type": "array", "minItems": 1,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "query": { "type": "string", "minLength": 5 },
+    "interval": { "type": "string", "pattern": "^[0-9]+[smhd]$" },
+    "from": { "type": "string", "pattern": "^now-[0-9]+[smhd]$" },
+    "to": { "const": "now" },
+    "max_signals": { "type": "integer", "minimum": 1, "maximum": 1000 },
+    "enabled": { "type": "boolean" },
+    "severity": { "enum": ["low", "medium", "high", "critical"] },
+    "risk_score": { "type": "integer", "minimum": 0, "maximum": 100 },
+    "tags": {
+      "type": "array", "minItems": 1, "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "false_positives": {
+      "type": "array", "minItems": 1,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "references": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^https?://" }
+    },
+    "note": { "type": "string" },
+    "setup": { "type": "string" },
+    "investigation_fields": { "type": "object" },
+    "exceptions_list": { "type": "array" },
+    "threat": {
+      "type": "array", "minItems": 1,
+      "items": { "$ref": "#/definitions/threat" }
+    },
+    "meta": { "$ref": "#/definitions/meta" }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["language"],
+        "properties": { "language": { "const": "esql" } }
+      },
+      "then": {
+        "properties": { "type": { "const": "esql" } },
+        "not": { "required": ["index"] }
+      },
+      "else": {
+        "properties": { "type": { "const": "query" } },
+        "required": ["index"]
+      }
+    },
+    {
+      "if": {
+        "required": ["enabled"],
+        "properties": { "enabled": { "const": true } }
+      },
+      "then": {
+        "properties": {
+          "meta": { "properties": { "status": { "const": "stable" } } }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["meta"],
+        "properties": {
+          "meta": {
+            "required": ["status"],
+            "properties": { "status": { "const": "stable" } }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "meta": {
+            "properties": { "reviewed_by": { "type": "string", "minLength": 1 } }
+          }
+        }
+      }
+    }
+  ],
+  "definitions": {
+    "meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status", "version", "created", "modified", "team", "environment",
+        "reviewed_by", "data_sources", "testing"
+      ],
+      "properties": {
+        "status": { "enum": ["experimental", "test", "stable", "deprecated"] },
+        "version": { "type": "integer", "minimum": 1 },
+        "created": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "modified": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "team": { "type": "string", "minLength": 1 },
+        "environment": { "type": "string" },
+        "reviewed_by": { "type": "string" },
+        "data_sources": { "type": "array", "items": { "type": "string" } },
+        "testing": { "type": "string" }
+      }
+    },
+    "threat": {
+      "type": "object",
+      "required": ["framework", "tactic", "technique"],
+      "properties": {
+        "framework": { "const": "MITRE ATT&CK" },
+        "tactic": {
+          "type": "object",
+          "required": ["id", "name", "reference"],
+          "properties": {
+            "id": { "type": "string", "pattern": "^TA\\d{4}$" },
+            "name": { "type": "string", "minLength": 1 },
+            "reference": { "type": "string", "pattern": "^https://attack\\.mitre\\.org/" }
+          }
+        },
+        "technique": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["id", "name", "reference"],
+            "properties": {
+              "id": { "type": "string", "pattern": "^T\\d{4}$" },
+              "name": { "type": "string", "minLength": 1 },
+              "reference": { "type": "string", "pattern": "^https://attack\\.mitre\\.org/" },
+              "subtechnique": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["id", "name", "reference"],
+                  "properties": {
+                    "id": { "type": "string", "pattern": "^T\\d{4}\\.\\d{3}$" },
+                    "name": { "type": "string", "minLength": 1 },
+                    "reference": { "type": "string", "pattern": "^https://attack\\.mitre\\.org/" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

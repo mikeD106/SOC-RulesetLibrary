@@ -1,0 +1,27 @@
+name: Delete Guard
+
+# Runs when a review is submitted. Rule deletions need 2 distinct non-author
+# approvals; every other PR passes immediately.
+on:
+  pull_request_review:
+    types: [submitted, edited]
+
+jobs:
+  guard:
+    name: guard
+    runs-on: ubuntu-latest
+    steps:
+      # Check out the BASE branch so a PR cannot edit the guard to bypass it.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+
+      - name: Require 2 approvals for rule deletions
+        env:
+          API_TOKEN: ${{ secrets.RULES_API_TOKEN || github.token }}
+        run: >
+          python3 scripts/deleteGuard.py --provider gitea
+          --api-url "${{ github.server_url }}/api/v1"
+          --repo "${{ github.repository }}"
+          --pr "${{ github.event.pull_request.number }}"
+          --required 2
