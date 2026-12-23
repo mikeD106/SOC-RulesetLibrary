@@ -52,27 +52,22 @@ DELETE_LABEL = "dual-approval"
 
 _STATE = {"root": None, "local": False, "provider": "unknown"}
 
-TACTICS = {
-    "Reconnaissance": "TA0043",
-    "Resource Development": "TA0042",
-    "Initial Access": "TA0001",
-    "Execution": "TA0002",
-    "Persistence": "TA0003",
-    "Privilege Escalation": "TA0004",
-    "Defense Evasion": "TA0005",
-    "Credential Access": "TA0006",
-    "Discovery": "TA0007",
-    "Lateral Movement": "TA0008",
-    "Collection": "TA0009",
-    "Command and Control": "TA0011",
-    "Exfiltration": "TA0010",
-    "Impact": "TA0040",
-}
 SEVERITIES = ["low", "medium", "high", "critical"]
 RISK_DEFAULT = {"low": 21, "medium": 47, "high": 73, "critical": 99}
 LANGUAGES = ["esql", "lucene", "kuery"]
-PLATFORMS = ["Windows", "Linux", "macOS", "Cloud", "Network", "Other"]
-DOMAINS = ["Endpoint", "Network", "Cloud", "Identity", "Application"]
+DATA_FILE = "data/mitre_attack.json"      # built by scripts/updateMitre.py
+OPTIONS_FILE = "config/options.yml"       # selectable values, editable via PR
+_CACHE = {}
+_PENDING = {}                             # new option values typed via "other"
+_FALLBACK_OPTIONS = {
+    "platforms": ["Windows", "Linux", "macOS", "Network", "Email", "Cloud"],
+    "domains": ["Endpoint", "Network", "Email", "Cloud", "Identity", "Application"],
+    "data_sources": ["Elastic Defend", "Winlogbeat", "FortiGate", "FortiMail"],
+    "use_cases": ["Threat Detection"],
+    "teams": ["detection-engineering"],
+    "environments": [],
+    "index_patterns": ["logs-*", "winlogbeat-*", "filebeat-*"],
+}
 STATUSES = ["experimental", "test", "stable", "deprecated"]
 
 
@@ -224,51 +219,404 @@ def _askQuery(language, current=None):
 
 
 # --------------------------------------------------------------------------
-# MITRE helper
+# Selection helpers: numbered, filterable, multi-select, "other"
 # --------------------------------------------------------------------------
-def _askThreat():
-    tactic = _askChoice("MITRE tactic", list(TACTICS))
-    techId = _ask(
-        "Technique ID (e.g. T1059)", pattern=r"[Tt]\d{4}", patternHint="(T1234)"
-    ).upper()
-    techName = _ask("Technique name (e.g. Command and Scripting Interpreter)")
-    technique = {
-        "id": techId,
-        "name": techName,
-        "reference": f"https://attack.mitre.org/techniques/{techId}/",
-    }
-    subId = _ask(
-        "Sub-technique ID (blank for none)",
-        required=False,
-        pattern=r"[Tt]\d{4}\.\d{3}",
-        patternHint="(T1234.001)",
-    ).upper()
-    if subId:
-        if not subId.startswith(techId + "."):
-            print(f"  ! sub-technique must start with {techId}. - skipping it")
+def _printColumns(rows):
+    if not rows:
+        print("  (empty)")
+        return
+    width = shutil.get_terminal_size((100, 20)).columns
+    colWidth = max(len(row) for row in rows) + 3
+    cols = max(1, min(3, width // colWidth))
+    perCol = -(-len(rows) // cols)
+    for i in range(perCol):
+        line = "".join(rows[i + j * perCol].ljust(colWidth)
+                       for j in range(cols) if i + j * perCol < len(rows))
+        print("  " + line.rstrip())
+
+
+def _parseSelection(raw, size):
+    """'1,3,5-7,o' -> ([0, 2, 4, 5, 6], True) or None if invalid (numbers are 1-based)."""
+    picks, wantOther = [], False
+    for token in raw.replace(" ", "").split(","):
+        if not token:
+            continue
+        if token.lower() == "o":
+            wantOther = True
+        elif re.fullmatch(r"\d+", token) and 1 <= int(token) <= size:
+            picks.append(int(token) - 1)
+        elif re.fullmatch(r"\d+-\d+", token):
+            start, end = (int(part) for part in token.split("-"))
+            if not 1 <= start <= end <= size:
+                return None
+            picks.extend(range(start - 1, end))
         else:
-            subName = _ask("Sub-technique name")
-            technique["subtechnique"] = [
-                {
-                    "id": subId,
-                    "name": subName,
-                    "reference": "https://attack.mitre.org/techniques/"
-                    + subId.replace(".", "/")
-                    + "/",
-                }
-            ]
-    threat = [
-        {
+            return None
+    return list(dict.fromkeys(picks)), wantOther
+
+
+def _askOther(existing):
+    """Ask for a value that is not in the list. Returns the canonical value or None."""
+    while True:
+        value = " ".join(input("  New value: ").split())
+        if not value:
+            return None
+        if "," in value:
+            print("  ! no commas - add one value at a time")
+            continue
+        for item in existing:
+            if item.lower() == value.lower():
+                return item
+        return value
+
+
+def _pickFromList(label, items, multi=False, allowOther=True, required=True, default=None):
+    """Numbered picker. Type text to filter, 'o' for other. Returns (selected, newValues)."""
+    items = list(items)
+    view = list(items)
+    while True:
+        _printColumns([f"{i:>3}. {value}" for i, value in enumerate(view, 1)])
+        notes = ["numbers like 1,3,5-7" if multi else "a number", "text = filter"]
+        if allowOther:
+            notes.append("o = other")
+        if view != items:
+            notes.append("* = show all")
+        if default:
+            notes.append("Enter = " + ", ".join(default))
+        elif not required:
+            notes.append("Enter = skip")
+        raw = input(f"{label} ({'; '.join(notes)}): ").strip()
+
+        if not raw:
+            if default:
+                return list(default), []
+            if not required:
+                return [], []
+            print("  ! this field is required")
+            continue
+        if raw == "*":
+            view = list(items)
+            continue
+
+        parsed = _parseSelection(raw, len(view)) if re.fullmatch(r"[0-9,\-\soO]+", raw) else None
+        if parsed is not None:
+            picks, wantOther = parsed
+            if wantOther and not allowOther:
+                print("  ! 'o' is not available here")
+                continue
+            if not multi and len(picks) + int(wantOther) > 1:
+                print("  ! pick only one")
+                continue
+            selected, newValues = [view[i] for i in picks], []
+            if wantOther:
+                value = _askOther(items)
+                if value is None:
+                    continue
+                if value not in selected:
+                    selected.append(value)
+                if value not in items:
+                    newValues.append(value)
+            if not selected:
+                print("  ! nothing selected")
+                continue
+            return selected, newValues
+
+        view = [value for value in items if raw.lower() in value.lower()]
+        if not view:
+            print(f"  ! no match for '{raw}'")
+            view = list(items)
+
+
+# --------------------------------------------------------------------------
+# Option lists (config/options.yml): new values typed via "other" are saved
+# into the same pull request so the whole team gets them.
+# --------------------------------------------------------------------------
+def _loadOptions():
+    if "options" not in _CACHE:
+        path = Path(_STATE["root"]) / OPTIONS_FILE
+        data = {}
+        if path.is_file():
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        merged = {key: [str(v) for v in (values or [])] for key, values in data.items()}
+        for key, values in _FALLBACK_OPTIONS.items():
+            merged.setdefault(key, list(values))
+        _CACHE["options"] = merged
+    return _CACHE["options"]
+
+
+def _askOption(key, label, multi=False, required=True, default=None):
+    items = _loadOptions().setdefault(key, [])
+    selected, newValues = _pickFromList(label, items, multi=multi,
+                                        required=required, default=default)
+    for value in newValues:
+        _PENDING.setdefault(key, []).append(value)
+        items.append(value)          # visible in later prompts of this session
+    return selected
+
+
+def _pendingOptionPaths():
+    return [OPTIONS_FILE] if _PENDING else []
+
+
+def _writeOptions():
+    if not _PENDING:
+        return
+    path = Path(_STATE["root"]) / OPTIONS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = ("# Selectable values for the ruleManager.py prompts.\n"
+              "# New values typed via 'o = other' are added here automatically (in the PR).\n"
+              "# You can also edit this file by hand in a PR.\n")
+    body = yaml.dump(_loadOptions(), Dumper=_RuleDumper, sort_keys=False,
+                     allow_unicode=True)
+    path.write_text(header + body, encoding="utf-8")
+
+
+def _describePending():
+    return "; ".join(f"{key}: {', '.join(values)}" for key, values in _PENDING.items())
+
+
+def _resetSession():
+    _CACHE.clear()
+    _PENDING.clear()
+
+
+def _prefixValues(tags, prefix):
+    return [tag.split(":", 1)[1] for tag in tags if tag.startswith(prefix + ":")]
+
+
+def _syncPrefixTags(tags, prefix, values):
+    kept = [tag for tag in tags if not tag.startswith(prefix + ":")]
+    return kept + [f"{prefix}:{value}" for value in values]
+
+
+# --------------------------------------------------------------------------
+# MITRE ATT&CK picker (search, browse by tactic, multi-select)
+# --------------------------------------------------------------------------
+def _loadMitre():
+    if "mitre" not in _CACHE:
+        path = Path(_STATE["root"]) / DATA_FILE
+        if not path.is_file():
+            raise RuntimeError(f"{DATA_FILE} not found - run scripts/updateMitre.py first")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["techById"] = {t["id"]: t for t in data["techniques"]}
+        data["tacticById"] = {t["id"]: t for t in data["tactics"]}
+        data["tacticByName"] = {t["name"]: t for t in data["tactics"]}
+        _CACHE["mitre"] = data
+    return _CACHE["mitre"]
+
+
+def _tacticNames(mitre, ids):
+    return [mitre["tacticById"][i]["name"] for i in ids if i in mitre["tacticById"]]
+
+
+def _rankMatch(needle, itemId, name):
+    idLow, nameLow = itemId.lower(), name.lower()
+    if needle == idLow:
+        return 0
+    if idLow.startswith(needle):
+        return 1
+    if nameLow.startswith(needle):
+        return 2
+    words = needle.split()
+    if words and all(word in nameLow or word in idLow for word in words):
+        return 3
+    return None
+
+
+def _searchMitre(mitre, query, limit=40):
+    needle = query.lower().strip()
+    hits = []
+    for tech in mitre["techniques"]:
+        rank = _rankMatch(needle, tech["id"], tech["name"])
+        if rank is not None:
+            hits.append((rank, tech["id"], tech, None))
+        for sub in tech["subs"]:
+            rank = _rankMatch(needle, sub["id"], sub["name"])
+            if rank is not None:
+                hits.append((rank, sub["id"], tech, sub))
+    hits.sort(key=lambda hit: (hit[0], hit[1]))
+    return hits[:limit]
+
+
+def _techRow(mitre, tech, sub=None):
+    tactics = ", ".join(_tacticNames(mitre, tech["tactics"]))
+    if sub:
+        return f"{sub['id']:<10} {sub['name']}  ({tech['name']}) [{tactics}]"
+    return f"{tech['id']:<10} {tech['name']}  [{tactics}]"
+
+
+def _addTechnique(state, mitre, tech, sub=None, tactics=None):
+    entry = state.setdefault(tech["id"], {"tactics": [], "subs": []})
+    if tactics is None:
+        if entry["tactics"]:
+            tactics = []                       # keep what was chosen before
+        elif len(tech["tactics"]) == 1:
+            tactics = list(tech["tactics"])
+        else:
+            names = _tacticNames(mitre, tech["tactics"])
+            print(f"  {tech['id']} {tech['name']} belongs to {len(names)} tactics.")
+            chosen, _ = _pickFromList("  Attach to which tactics", names, multi=True,
+                                      allowOther=False, default=names)
+            tactics = [mitre["tacticByName"][name]["id"] for name in chosen]
+    for tacticId in tactics:
+        if tacticId not in entry["tactics"]:
+            entry["tactics"].append(tacticId)
+    if sub and sub["id"] not in entry["subs"]:
+        entry["subs"].append(sub["id"])
+
+
+def _mitreSearch(state, mitre, query):
+    hits = _searchMitre(mitre, query)
+    if not hits:
+        print(f"  ! nothing matches '{query}'")
+        return
+    lookup = {}
+    for _, _, tech, sub in hits:
+        lookup[_techRow(mitre, tech, sub)] = (tech, sub)
+    if len(hits) == 40:
+        print("  (showing the first 40 matches - refine the search for more)")
+    chosen, _ = _pickFromList("Add", list(lookup), multi=True, allowOther=False,
+                              required=False)
+    for row in chosen:
+        tech, sub = lookup[row]
+        _addTechnique(state, mitre, tech, sub)
+
+
+def _mitreBrowse(state, mitre):
+    names = [tactic["name"] for tactic in mitre["tactics"]]
+    picked, _ = _pickFromList("Tactic(s)", names, multi=True, allowOther=False,
+                              required=False)
+    for name in picked:
+        tactic = mitre["tacticByName"][name]
+        techs = [t for t in mitre["techniques"] if tactic["id"] in t["tactics"]]
+        rows = {}
+        for tech in techs:
+            suffix = f"  [{len(tech['subs'])} sub]" if tech["subs"] else ""
+            rows[f"{tech['id']:<7} {tech['name']}{suffix}"] = tech
+        print(f"\n  {name}: {len(techs)} techniques")
+        chosen, _ = _pickFromList(f"{name} - technique(s)", list(rows), multi=True,
+                                  allowOther=False, required=False)
+        for row in chosen:
+            tech = rows[row]
+            _addTechnique(state, mitre, tech, None, tactics=[tactic["id"]])
+            if tech["subs"]:
+                subRows = {f"{s['id']:<10} {s['name']}": s for s in tech["subs"]}
+                subs, _ = _pickFromList(f"{tech['id']} sub-technique(s)", list(subRows),
+                                        multi=True, allowOther=False, required=False)
+                for subRow in subs:
+                    _addTechnique(state, mitre, tech, subRows[subRow],
+                                  tactics=[tactic["id"]])
+
+
+def _mitreReview(state, mitre):
+    entries = {}
+    for techId in sorted(state):
+        tech = mitre["techById"][techId]
+        names = ", ".join(_tacticNames(mitre, state[techId]["tactics"] or tech["tactics"]))
+        entries[f"{techId:<10} {tech['name']}  [{names}]"] = ("tech", techId, None)
+        subNames = {s["id"]: s["name"] for s in tech["subs"]}
+        for subId in sorted(state[techId]["subs"]):
+            entries[f"    {subId:<10} {subNames.get(subId, '?')}"] = ("sub", techId, subId)
+    if not entries:
+        print("  nothing selected yet")
+        return
+    removed, _ = _pickFromList("Remove", list(entries), multi=True, allowOther=False,
+                               required=False)
+    for row in removed:
+        kind, techId, subId = entries[row]
+        if kind == "tech":
+            state.pop(techId, None)
+        elif techId in state and subId in state[techId]["subs"]:
+            state[techId]["subs"].remove(subId)
+
+
+def _summarize(state):
+    if not state:
+        return "nothing yet"
+    parts = []
+    for techId in sorted(state):
+        subs = ", ".join(sub.split(".")[1] for sub in sorted(state[techId]["subs"]))
+        parts.append(f"{techId}" + (f" (.{subs})" if subs else ""))
+    return f"{len(state)} technique(s): " + ", ".join(parts)
+
+
+def _threatToState(threat, mitre):
+    state = {}
+    for entry in threat or []:
+        tacticId = (entry.get("tactic") or {}).get("id")
+        for tech in entry.get("technique") or []:
+            techId = tech.get("id")
+            if techId not in mitre["techById"]:
+                print(f"  ~ {techId} is not in the ATT&CK dataset - dropped")
+                continue
+            slot = state.setdefault(techId, {"tactics": [], "subs": []})
+            if tacticId in mitre["tacticById"] and tacticId not in slot["tactics"]:
+                slot["tactics"].append(tacticId)
+            for sub in tech.get("subtechnique") or []:
+                if sub.get("id") and sub["id"] not in slot["subs"]:
+                    slot["subs"].append(sub["id"])
+    return state
+
+
+def _stateToThreat(state, mitre):
+    byTactic = {}
+    for techId, slot in state.items():
+        for tacticId in (slot["tactics"] or mitre["techById"][techId]["tactics"]):
+            byTactic.setdefault(tacticId, []).append(techId)
+    threat, names = [], []
+    for tactic in mitre["tactics"]:
+        techIds = sorted(byTactic.get(tactic["id"], []))
+        if not techIds:
+            continue
+        techniques = []
+        for techId in techIds:
+            tech = mitre["techById"][techId]
+            item = {"id": techId, "name": tech["name"],
+                    "reference": f"https://attack.mitre.org/techniques/{techId}/"}
+            subs = [s for s in tech["subs"] if s["id"] in state[techId]["subs"]]
+            if subs:
+                item["subtechnique"] = [
+                    {"id": s["id"], "name": s["name"],
+                     "reference": "https://attack.mitre.org/techniques/"
+                                  + s["id"].replace(".", "/") + "/"}
+                    for s in subs]
+            techniques.append(item)
+        threat.append({
             "framework": "MITRE ATT&CK",
-            "tactic": {
-                "id": TACTICS[tactic],
-                "name": tactic,
-                "reference": f"https://attack.mitre.org/tactics/{TACTICS[tactic]}/",
-            },
-            "technique": [technique],
-        }
-    ]
-    return tactic, threat
+            "tactic": {"id": tactic["id"], "name": tactic["name"],
+                       "reference": f"https://attack.mitre.org/tactics/{tactic['id']}/"},
+            "technique": techniques,
+        })
+        names.append(tactic["name"])
+    return threat, names
+
+
+def _askThreat(current=None):
+    """Interactive ATT&CK picker. Returns (threat list, tactic names in matrix order)."""
+    mitre = _loadMitre()
+    state = _threatToState(current, mitre)
+    print(f"\nMITRE ATT&CK v{mitre['version']} picker "
+          f"(type a name or ID at the prompt to search, e.g. 'phishing' or 'T1059')")
+    while True:
+        print(f"\n  Selected: {_summarize(state)}")
+        print("  s) search    b) browse by tactic    l) review/remove    d) done")
+        choice = input("MITRE> ").strip()
+        key = choice.lower()
+        if key == "d":
+            if not state:
+                print("  ! select at least one technique")
+                continue
+            return _stateToThreat(state, mitre)
+        if key == "b":
+            _mitreBrowse(state, mitre)
+        elif key == "l":
+            _mitreReview(state, mitre)
+        elif key == "s" or not choice:
+            query = input("  Search (name or ID): ").strip()
+            if query:
+                _mitreSearch(state, mitre, query)
+        else:
+            _mitreSearch(state, mitre, choice)
 
 
 # --------------------------------------------------------------------------
@@ -569,20 +917,21 @@ def _submitChange(action, slug, applyFn, paths, commitMsg, prTitle, prBody, labe
 def _createRule():
     print("\n=== Create new rule ===")
     _syncBase()
+    _resetSession()
     name = _ask("Rule name")
     description = _ask("Description (what it detects and why)")
     authors = _askCsv("Author(s)", default=[_gitUser()])
-    platform = _askChoice("Platform", PLATFORMS, default="Windows")
-    domain = _askChoice("Domain", DOMAINS, default="Endpoint")
+    platforms = _askOption("platforms", "Platform / OS", multi=True)
+    domains = _askOption("domains", "Domain", multi=True)
+    dataSources = _askOption("data_sources", "Data source(s)", multi=True)
+    useCases = _askOption("use_cases", "Use case", multi=True,
+                          default=["Threat Detection"])
     language = _askChoice("Query language", LANGUAGES, default="esql")
 
     ruleType = "esql" if language == "esql" else "query"
     index = []
     if language != "esql":
-        index = _askCsv("Index patterns (e.g. logs-*, winlogbeat-*)")
-        while not index:
-            print("  ! at least one index pattern is required for lucene/kuery")
-            index = _askCsv("Index patterns")
+        index = _askOption("index_patterns", "Index pattern(s)", multi=True)
     query = _askQuery(language)
 
     interval = _ask("Run interval", default="5m", pattern=r"\d+[smhd]",
@@ -594,15 +943,27 @@ def _createRule():
                     pattern=r"\d{1,3}"))
     risk = min(risk, 100)
 
-    tactic, threat = _askThreat()
+    threat, tacticNames = _askThreat()
+    if len(tacticNames) > 1:
+        print("\nThis rule maps to several tactics.")
+        primary = _pickFromList("Primary tactic (decides the rules/ sub-folder)",
+                                tacticNames, allowOther=False,
+                                default=[tacticNames[0]])[0][0]
+    else:
+        primary = tacticNames[0]
+
     extraTags = _askCsv("Extra tags", default=None)
-    tags = [f"Domain:{domain}", f"OS:{platform}", "Use Case:Threat Detection",
-            f"Tactic:{tactic}"] + extraTags
+    tags = list(dict.fromkeys(
+        [f"Domain:{v}" for v in domains] + [f"OS:{v}" for v in platforms]
+        + [f"Data Source:{v}" for v in dataSources]
+        + [f"Use Case:{v}" for v in useCases]
+        + [f"Tactic:{v}" for v in tacticNames] + extraTags))
     falsePositives = _askLines("False positives") or ["Unknown"]
     references = _askLines("References (URLs)")
     note = _askMultiline("Triage notes (optional, END alone to skip)")
-    environment = _ask("Environment/client (optional)", required=False)
-    dataSources = _askCsv("Data sources (e.g. winlogbeat, elastic-defend)")
+    environment = (_askOption("environments", "Environment / client", required=False)
+                   or [""])[0]
+    team = _askOption("teams", "Team", default=["detection-engineering"])[0]
     testing = _ask("How was it tested? (optional)", required=False)
 
     rule = {
@@ -634,7 +995,7 @@ def _createRule():
             "version": 1,
             "created": _today(),
             "modified": _today(),
-            "team": "detection-engineering",
+            "team": team,
             "environment": environment,
             "reviewed_by": "",
             "data_sources": dataSources,
@@ -642,8 +1003,8 @@ def _createRule():
         },
     })
 
-    relative = Path(RULES_DIR) / _slugify(tactic) / (
-        f"{_slugify(platform)}_{_slugify(name)}.yml"
+    relative = Path(RULES_DIR) / _slugify(primary) / (
+        f"{_slugify(platforms[0])}_{_slugify(name)}.yml"
     )
     target = Path(_STATE["root"]) / relative
     if target.exists():
@@ -653,28 +1014,39 @@ def _createRule():
     print("\n--- Preview ---")
     print(_dumpYaml(rule))
     print(f"File: {relative.as_posix()}")
+    if _PENDING:
+        print(f"New option values (saved to {OPTIONS_FILE} in the same PR): "
+              f"{_describePending()}")
     if not _askYesNo("Save and submit?", default=True):
         print("  cancelled")
         return
 
     body = (f"New rule: **{name}**\n\n- rule_id: `{rule['rule_id']}`\n"
             f"- severity: {severity}\n- language: {language}\n"
+            f"- tactics: {', '.join(tacticNames)}\n"
             f"- status: experimental (disabled until reviewed)\n")
+    if _PENDING:
+        body += f"- new option values: {_describePending()}\n"
+
+    def _apply():
+        _writeRule(target, rule)
+        _writeOptions()
+
     _submitChange(
-        "create", _slugify(name),
-        lambda: _writeRule(target, rule),
-        [relative.as_posix()],
+        "create", _slugify(name), _apply,
+        [relative.as_posix()] + _pendingOptionPaths(),
         f"rule: add {name}",
         f"[NEW] {name}", body, [],
     )
+    _PENDING.clear()
 
 
 # --------------------------------------------------------------------------
 # 2) Edit
 # --------------------------------------------------------------------------
-EDIT_FIELDS = ["name", "description", "query", "schedule", "severity", "tags",
-               "false_positives", "references", "threat", "note", "status",
-               "testing"]
+EDIT_FIELDS = ["name", "description", "query", "schedule", "severity",
+               "classification", "environment", "tags", "false_positives",
+               "references", "threat", "note", "status", "testing"]
 
 
 def _applyEdit(rule, field):
@@ -703,8 +1075,28 @@ def _applyEdit(rule, field):
             "false positives", rule.get("false_positives", [])) or ["Unknown"]
     elif field == "references":
         rule["references"] = _editLines("references", rule.get("references", []))
+    elif field == "classification":
+        tags = rule.get("tags", [])
+        for key, prefix, label in (("domains", "Domain", "Domain(s)"),
+                                   ("platforms", "OS", "Platform(s)"),
+                                   ("data_sources", "Data Source", "Data source(s)"),
+                                   ("use_cases", "Use Case", "Use case(s)")):
+            current = _prefixValues(tags, prefix)
+            if prefix == "Data Source" and not current:
+                current = meta.get("data_sources", [])
+            chosen = _askOption(key, label, multi=True, default=current or None)
+            tags = _syncPrefixTags(tags, prefix, chosen)
+            if prefix == "Data Source":
+                meta["data_sources"] = chosen
+        rule["tags"] = tags
+    elif field == "environment":
+        current = meta.get("environment", "")
+        chosen = _askOption("environments", "Environment / client", required=False,
+                            default=[current] if current else None)
+        meta["environment"] = chosen[0] if chosen else ""
     elif field == "threat":
-        _, rule["threat"] = _askThreat()
+        rule["threat"], names = _askThreat(rule.get("threat"))
+        rule["tags"] = _syncPrefixTags(rule.get("tags", []), "Tactic", names)
     elif field == "note":
         print("Current note:\n" + (rule.get("note") or "(empty)"))
         if _askYesNo("Replace note?"):
@@ -720,6 +1112,7 @@ def _applyEdit(rule, field):
 def _editRule():
     print("\n=== Edit existing rule ===")
     _syncBase()
+    _resetSession()
     path, original = _pickRule()
     rule = yaml.safe_load(path.read_text(encoding="utf-8"))
     before = _dumpYaml(original)
@@ -753,18 +1146,44 @@ def _editRule():
         print("  cancelled")
         return
 
-    relative = _relPath(path)
+    # the rules/<tactic>/ folder must match one of the rule's tactics
+    newPath = path
+    tacticNames = [t["tactic"]["name"] for t in rule["threat"]]
+    if path.parent.name not in [_slugify(n) for n in tacticNames]:
+        if len(tacticNames) > 1:
+            primary = _pickFromList("Primary tactic (new rules/ sub-folder)", tacticNames,
+                                    allowOther=False, default=[tacticNames[0]])[0][0]
+        else:
+            primary = tacticNames[0]
+        newPath = _rulesRoot() / _slugify(primary) / path.name
+        print(f"  File moves: {_relPath(path)} -> {_relPath(newPath)}")
+    if _PENDING:
+        print(f"New option values (saved to {OPTIONS_FILE} in the same PR): "
+              f"{_describePending()}")
+
     reason = _ask("Short reason for the change")
     body = (f"Edit rule: **{rule['name']}**\n\n- fields changed: "
             f"{', '.join(changed)}\n- new meta.version: {meta['version']}\n"
             f"- reason: {reason}\n")
+    if newPath != path:
+        body += f"- moved to `{_relPath(newPath)}`\n"
+    if _PENDING:
+        body += f"- new option values: {_describePending()}\n"
+
+    def _apply():
+        _writeRule(newPath, rule)
+        if newPath != path:
+            path.unlink()
+        _writeOptions()
+
+    paths = [_relPath(path)] + ([_relPath(newPath)] if newPath != path else [])
     _submitChange(
-        "edit", _slugify(rule["name"]),
-        lambda: _writeRule(path, rule),
-        [relative],
+        "edit", _slugify(rule["name"]), _apply,
+        paths + _pendingOptionPaths(),
         f"rule: update {rule['name']} ({', '.join(changed)})",
         f"[EDIT] {rule['name']}", body, [],
     )
+    _PENDING.clear()
 
 
 # --------------------------------------------------------------------------

@@ -1,0 +1,70 @@
+# Selectable values for the ruleManager.py prompts.
+# New values typed via 'o = other' are added here automatically (in the PR).
+# You can also edit this file by hand in a PR.
+platforms:
+  - Windows
+  - Linux
+  - macOS
+  - Network
+  - Email
+  - Cloud
+  - SaaS
+  - Containers
+  - Mobile
+domains:
+  - Endpoint
+  - Network
+  - Email
+  - Cloud
+  - Identity
+  - Application
+  - Web
+  - Database
+data_sources:
+  - Elastic Defend
+  - Winlogbeat
+  - Sysmon
+  - Windows Security Log
+  - Linux Auditd
+  - Linux Syslog
+  - FortiGate
+  - FortiMail
+  - Palo Alto
+  - Cisco ASA
+  - pfSense
+  - Sophos Central
+  - Suricata
+  - Zeek
+  - DNS Logs
+  - Proxy Logs
+  - Web Server Logs
+  - AWS CloudTrail
+  - AWS GuardDuty
+  - Azure Activity Logs
+  - Entra ID
+  - Microsoft 365
+  - Google Workspace
+  - Okta
+use_cases:
+  - Threat Detection
+  - Log Auditing
+  - Identity and Access Audit
+  - Asset Visibility
+  - Vulnerability
+  - Compliance
+teams:
+  - detection-engineering
+  - cyber-threat-intelligence
+  - network-security
+  - automation-engineering
+environments: []
+index_patterns:
+  - logs-*
+  - winlogbeat-*
+  - filebeat-*
+  - auditbeat-*
+  - logs-endpoint.events.*
+  - logs-fortinet-fortimail-*
+  - logs-fortinet-fortigate-*
+  - logs-system.*
+  - logs-aws.cloudtrail-*

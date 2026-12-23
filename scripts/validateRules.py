@@ -68,8 +68,54 @@ def _formatSchemaError(error):
     return f"{location}: {error.message[:200]}"
 
 
-def _semanticChecks(relPath, rule):
+def _loadMitre(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    data["techById"] = {t["id"]: t for t in data["techniques"]}
+    data["tacticById"] = {t["id"]: t for t in data["tactics"]}
+    return data
+
+
+def _mitreChecks(rule, mitre):
+    """Technique/tactic IDs, names and tactic membership must match ATT&CK."""
     problems = []
+    for entry in rule.get("threat") or []:
+        tactic = (entry or {}).get("tactic") or {}
+        known = mitre["tacticById"].get(tactic.get("id"))
+        if not known:
+            problems.append(f"unknown MITRE tactic id {tactic.get('id')}")
+            continue
+        if tactic.get("name") != known["name"]:
+            problems.append(f"tactic {tactic['id']} is '{known['name']}', "
+                            f"not '{tactic.get('name')}'")
+        for tech in (entry or {}).get("technique") or []:
+            ref = mitre["techById"].get(tech.get("id"))
+            if not ref:
+                problems.append(f"unknown MITRE technique {tech.get('id')}")
+                continue
+            if tech.get("name") != ref["name"]:
+                problems.append(f"technique {ref['id']} is '{ref['name']}', "
+                                f"not '{tech.get('name')}'")
+            if tactic["id"] not in ref["tactics"]:
+                problems.append(f"technique {ref['id']} does not belong to tactic "
+                                f"{known['name']} ({tactic['id']})")
+            subNames = {sub["id"]: sub["name"] for sub in ref["subs"]}
+            for sub in tech.get("subtechnique") or []:
+                if sub.get("id") not in subNames:
+                    problems.append(f"unknown sub-technique {sub.get('id')} "
+                                    f"under {ref['id']}")
+                elif sub.get("name") != subNames[sub["id"]]:
+                    problems.append(f"sub-technique {sub['id']} is "
+                                    f"'{subNames[sub['id']]}', not '{sub.get('name')}'")
+    return problems
+
+
+def _semanticChecks(relPath, rule, mitre=None):
+    problems = []
+    if mitre:
+        problems += _mitreChecks(rule, mitre)
 
     if not PATH_PATTERN.match(relPath):
         problems.append(
@@ -132,12 +178,17 @@ def _main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rules-dir", default="rules")
     parser.add_argument("--schema", default="schema/rule.schema.json")
+    parser.add_argument("--mitre", default="data/mitre_attack.json",
+                        help="bundled ATT&CK dataset (skipped if the file is missing)")
     parser.add_argument("--format", choices=["plain", "github"], default="plain")
     args = parser.parse_args()
     _FORMAT["mode"] = args.format
 
     schema = json.loads(Path(args.schema).read_text(encoding="utf-8"))
     validator = Draft7Validator(schema)
+    mitre = _loadMitre(args.mitre)
+    if mitre is None:
+        print(f"NOTE: {args.mitre} not found - MITRE ID/name checks skipped")
     files = sorted(Path(args.rules_dir).rglob("*.yml"))
     failures = 0
     ruleIds = defaultdict(list)
@@ -158,7 +209,7 @@ def _main():
         problems = [_formatSchemaError(e)
                     for e in sorted(validator.iter_errors(rule),
                                     key=lambda e: list(map(str, e.absolute_path)))]
-        problems += _semanticChecks(relPath, rule)
+        problems += _semanticChecks(relPath, rule, mitre)
         if isinstance(rule.get("rule_id"), str):
             ruleIds[rule["rule_id"]].append(relPath)
 
