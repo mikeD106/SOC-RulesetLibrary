@@ -1,0 +1,74 @@
+rule_id: bdb39b23-a341-4644-a333-0797781ff91e
+name: '[JTrust] [Fortimail] - Outbound Mail to Personal Mailbox'
+description: To alert if there is outbound email traffic to some personal email domain, and has total
+  size of 50-100 megabyte, that indicate big files are moving inside email (mini DLP)
+author:
+  - michael.dragon
+type: esql
+language: esql
+query: |-
+  FROM logs-fortinet-fortimail-*
+  | WHERE @timestamp > NOW() - 62 minutes
+    AND event.dataset == "fortinet_fortimail.log"
+    AND fml.type == "statistics"
+    AND fml.direction == "out"
+    AND TO_LOWER(email.from.address) LIKE "*@jtrustbank.co.id"
+    AND NOT (COALESCE(fml.disposition, "") LIKE "*Reject*"
+          OR COALESCE(fml.disposition, "") LIKE "*Discard*"
+          OR COALESCE(fml.disposition, "") LIKE "*Quarantine*")
+  | EVAL sender = TO_LOWER(email.from.address)
+  | EVAL recipientDomain = REPLACE(TO_LOWER(email.to.address), "^.*@", "")
+  | WHERE recipientDomain IN ("gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.id", "outlook.com", "hotmail.com", "live.com", "icloud.com", "proton.me", "protonmail.com", "aol.com", "gmx.com", "mail.com", "zoho.com")
+  | STATS messages = COUNT_DISTINCT(email.message_id),
+          recipients = COUNT_DISTINCT(email.to.address),
+          personalDomains = VALUES(recipientDomain),
+          recipientSample = MV_SLICE(VALUES(TO_LOWER(email.to.address)), 0, 4),
+          subjectSample = MV_SLICE(VALUES(email.subject), 0, 4),
+          totalBytes = SUM(fml.message_length),
+          maxBytes = MAX(fml.message_length),
+          firstSeen = MIN(@timestamp),
+          lastSeen = MAX(@timestamp)
+    BY sender, client_id
+  | WHERE maxBytes >= 50485760 OR totalBytes >= 100000000
+  | EVAL maxMessageMB = ROUND(TO_DOUBLE(maxBytes) / 50485760, 1)
+  | EVAL totalMB = ROUND(TO_DOUBLE(totalBytes) / 50485760, 1)
+  | EVAL trigger = CASE(maxBytes >= 50485760, "single large message", "cumulative volume")
+  | EVAL summary = CONCAT(sender, " sent ", TO_STRING(messages), " message(s) (", TO_STRING(totalMB), " MB total, largest ", TO_STRING(maxMessageMB), " MB) to ", TO_STRING(recipients), " personal address(es) for ", client_id)
+  | KEEP summary, trigger, client_id, sender, messages, recipients, maxMessageMB, totalMB, personalDomains, recipientSample, subjectSample, firstSeen, lastSeen
+interval: 1h
+from: now-6m
+to: now
+max_signals: 100
+enabled: false
+severity: medium
+risk_score: 47
+tags:
+  - Domain:Identity
+  - OS:Other
+  - Use Case:Threat Detection
+  - Tactic:Exfiltration
+false_positives:
+  - Source IP is coming from JTrust trusted segment
+references: []
+note: ''
+threat:
+  - framework: MITRE ATT&CK
+    tactic:
+      id: TA0010
+      name: Exfiltration
+      reference: https://attack.mitre.org/tactics/TA0010/
+    technique:
+      - id: T1048
+        name: Exfiltration Over Alternative Protocol
+        reference: https://attack.mitre.org/techniques/T1048/
+meta:
+  status: experimental
+  version: 1
+  created: '2026-12-23'
+  modified: '2026-12-23'
+  team: detection-engineering
+  environment: JTrust
+  reviewed_by: ''
+  data_sources:
+    - fortimail
+  testing: ''
