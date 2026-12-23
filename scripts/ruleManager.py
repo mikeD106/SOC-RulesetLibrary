@@ -19,8 +19,12 @@ Usage:
   python3 ruleManager.py --provider gitea     # force provider (self-hosted domains)
   python3 ruleManager.py --local              # only write files, skip all git steps
 
+Settings can live in a git-ignored `.env` file at the repo root (see
+.env.example); real environment variables take priority over it.
 Env: GITEA_TOKEN (Gitea PRs), RULE_BASE_URL (override web/API base URL,
-e.g. https://git.example.com:3000), RULE_PROVIDER (same as --provider).
+e.g. https://git.example.com:3000), RULE_PROVIDER (same as --provider),
+RULE_INSECURE=1 (skip TLS certificate verification for the Gitea API; use only
+on a trusted internal network, or set SSL_CERT_FILE to your CA bundle instead).
 """
 
 import argparse
@@ -30,6 +34,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import urllib.error
@@ -398,13 +403,52 @@ def _remoteInfo():
     return _parseRemote(_git("remote", "get-url", REMOTE))
 
 
+def _loadDotenv(root):
+    """Load KEY=VALUE pairs from <root>/.env into os.environ (real env vars win)."""
+    path = Path(root) / ".env"
+    if not path.is_file():
+        return
+    if path.stat().st_mode & 0o077:
+        print("  ~ .env is readable by other users - run: chmod 600 .env")
+    ignored = subprocess.run(["git", "check-ignore", "-q", ".env"], cwd=root,
+                             capture_output=True)
+    if ignored.returncode == 1:
+        print("  ~ .env is NOT git-ignored - add '.env' to .gitignore before committing")
+    for rawLine in path.read_text(encoding="utf-8").splitlines():
+        line = rawLine.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        elif " #" in value:
+            value = value.split(" #", 1)[0].rstrip()
+        if value.startswith("~/"):
+            value = os.path.expanduser(value)
+        if key and value and key not in os.environ:
+            os.environ[key] = value
+
+
+def _sslContext():
+    if os.environ.get("RULE_INSECURE") != "1":
+        return None
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
 def _httpJson(method, url, token, payload=None):
     data = json.dumps(payload).encode() if payload is not None else None
     request = urllib.request.Request(url, data=data, method=method)
     request.add_header("Content-Type", "application/json")
     request.add_header("Authorization", f"token {token}")
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=30,
+                                    context=_sslContext()) as response:
             return json.loads(response.read() or b"null")
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"{method} {url} -> HTTP {exc.code}: {exc.read()[:300]!r}")
@@ -448,7 +492,14 @@ def _openGiteaPr(branch, title, body, labels):
     api = f"{_baseUrl(remote)}/api/v1/repos/{remote['path']}"
     payload = {"head": branch, "base": BASE_BRANCH, "title": title, "body": body}
     if labels:
-        known = {l["name"]: l["id"] for l in _httpJson("GET", f"{api}/labels?limit=50", token)}
+        try:
+            known = {l["name"]: l["id"]
+                     for l in _httpJson("GET", f"{api}/labels?limit=50", token)}
+        except RuntimeError:
+            known = {}
+            print("  ~ could not list labels (token may need 'issue: Read') - "
+                  "PR created without labels")
+            labels = []
         ids = [known[name] for name in labels if name in known]
         missing = [name for name in labels if name not in known]
         if missing:
@@ -765,12 +816,14 @@ def _main():
     _STATE["local"] = args.local
     if args.local:
         _STATE["root"] = str(Path(args.repo).resolve())
+        _loadDotenv(_STATE["root"])
     else:
         top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=args.repo,
                              capture_output=True, text=True)
         if top.returncode != 0:
             sys.exit("Not inside a git repository (use --local to skip git).")
         _STATE["root"] = top.stdout.strip()
+        _loadDotenv(_STATE["root"])
         _STATE["provider"] = _detectProvider(_remoteInfo(), args.provider)
         print(f"Git host: {_STATE['provider']}")
 
