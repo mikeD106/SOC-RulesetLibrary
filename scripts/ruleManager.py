@@ -20,7 +20,9 @@ Usage:
   python3 ruleManager.py --local              # only write files, skip all git steps
 
 Env: GITEA_TOKEN (Gitea PRs), RULE_BASE_URL (override web/API base URL,
-e.g. https://git.example.com:3000), RULE_PROVIDER (same as --provider).
+e.g. https://git.example.com:3000), RULE_PROVIDER (same as --provider),
+RULE_INSECURE=1 (skip TLS certificate verification for the Gitea API; use only
+on a trusted internal network, or set SSL_CERT_FILE to your CA bundle instead).
 """
 
 import argparse
@@ -30,6 +32,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import urllib.error
@@ -398,13 +401,23 @@ def _remoteInfo():
     return _parseRemote(_git("remote", "get-url", REMOTE))
 
 
+def _sslContext():
+    if os.environ.get("RULE_INSECURE") != "1":
+        return None
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
 def _httpJson(method, url, token, payload=None):
     data = json.dumps(payload).encode() if payload is not None else None
     request = urllib.request.Request(url, data=data, method=method)
     request.add_header("Content-Type", "application/json")
     request.add_header("Authorization", f"token {token}")
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=30,
+                                    context=_sslContext()) as response:
             return json.loads(response.read() or b"null")
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"{method} {url} -> HTTP {exc.code}: {exc.read()[:300]!r}")
